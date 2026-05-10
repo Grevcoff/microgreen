@@ -4,6 +4,7 @@ import sys
 from database import Database
 from ui.main_window import MainWindow
 from utils.backup import BackupManager
+from utils.notifications_scheduler import NotificationsScheduler
 
 
 class MicroGreenApp:
@@ -31,6 +32,10 @@ class MicroGreenApp:
         
         # Главное окно
         self.main_window = MainWindow(self.root, self.db, self.backup_manager)
+
+        # Планировщик Telegram‑дайджестов
+        self.notifications = NotificationsScheduler(self.root, self.db)
+        self.notifications.start()
         
         # Запускаем проверку бэкапов через after() (без threading)
         self.schedule_backup_check()

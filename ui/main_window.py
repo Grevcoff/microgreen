@@ -9,6 +9,8 @@ from ui.lot_card_dialog import LotCardDialog
 from ui.varieties_window import VarietiesWindow
 from ui.buyers_window import BuyersWindow
 from ui.reports_window import ReportsWindow
+from ui.orders_window import OrdersWindow
+from ui.notifications_telegram_window import NotificationsTelegramWindow
 
 
 class MainWindow(ctk.CTkFrame):
@@ -43,7 +45,9 @@ class MainWindow(ctk.CTkFrame):
             ("📊", "Главная", self.show_dashboard),
             ("🌱", "Шаблоны культур", self.show_varieties),
             ("👥", "Покупатели", self.show_buyers),
+            ("📦", "Заказы / накладные", self.show_orders),
             ("📈", "Отчеты", self.show_reports),
+            ("📣", "Telegram", self.show_notifications_telegram),
             ("💾", "Бэкапы", self.show_backups),
             ("⚙️", "Настройки", self.show_settings),
         ]
@@ -376,6 +380,16 @@ class MainWindow(ctk.CTkFrame):
         """Показывает окно управления покупателями"""
         self.clear_content()
         self.buyers_window = BuyersWindow(self.content_frame, self.db)
+
+    def show_orders(self):
+        """Заказы, подбор партий и накладные"""
+        self.clear_content()
+        self.orders_window = OrdersWindow(self.content_frame, self.db)
+
+    def show_notifications_telegram(self):
+        """Настройки Telegram и предпросмотр дайджеста"""
+        self.clear_content()
+        self.notifications_window = NotificationsTelegramWindow(self.content_frame, self.db)
     
     def show_reports(self):
         """Показывает окно отчетов"""
