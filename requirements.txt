@@ -1,0 +1,6 @@
+customtkinter
+pandas
+Pillow
+openpyxl
+schedule
+matplotlib
