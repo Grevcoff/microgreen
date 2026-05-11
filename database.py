@@ -17,6 +17,7 @@ class Database:
         """Создает подключение к базе данных"""
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
     
     def close(self):
         """Закрывает подключение к базе данных"""
@@ -97,6 +98,47 @@ class Database:
             reasons = ["Плесень", "Низкая всхожесть", "Переросли", "Мех. повреждение", "Истек срок", "Другое"]
             for i, reason in enumerate(reasons, 1):
                 cursor.execute("INSERT INTO writeoff_reasons (id, reason) VALUES (?, ?)", (i, reason))
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                buyer_id INTEGER NOT NULL,
+                notes TEXT,
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (buyer_id) REFERENCES buyers(id)
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS order_lines (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL,
+                variety_id INTEGER NOT NULL,
+                qty INTEGER NOT NULL DEFAULT 1,
+                FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE,
+                FOREIGN KEY (variety_id) REFERENCES varieties(id)
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS order_line_lots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_line_id INTEGER NOT NULL,
+                lot_id INTEGER NOT NULL,
+                unit_price REAL NOT NULL,
+                FOREIGN KEY (order_line_id) REFERENCES order_lines(id) ON DELETE CASCADE,
+                FOREIGN KEY (lot_id) REFERENCES lots(id),
+                UNIQUE (lot_id)
+            )
+        """)
         
         self.conn.commit()
     
@@ -637,3 +679,329 @@ class Database:
         cursor.execute("SELECT * FROM varieties WHERE id = ?", (variety_id,))
         row = cursor.fetchone()
         return dict(row) if row else None
+
+    def get_pickable_lots_for_variety(self, variety_id: int) -> List[Dict]:
+        """Лоты ready/harvested, не зарезервированные активными заказами (draft/picking)."""
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            SELECT l.*, v.name as variety_name
+            FROM lots l
+            LEFT JOIN varieties v ON l.variety_id = v.id
+            WHERE l.variety_id = ?
+              AND l.status IN ('ready', 'harvested')
+              AND NOT EXISTS (
+                  SELECT 1 FROM order_line_lots oll
+                  JOIN order_lines ol ON oll.order_line_id = ol.id
+                  JOIN orders o ON ol.order_id = o.id
+                  WHERE oll.lot_id = l.id
+                    AND o.status IN ('draft', 'picking')
+              )
+            ORDER BY datetime(l.sow_datetime) ASC
+            """,
+            (variety_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+    # ===== APP SETTINGS =====
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT value FROM app_settings WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        if row:
+            return row[0]
+        return default
+
+    def set_setting(self, key: str, value: str) -> None:
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            INSERT INTO app_settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """, (key, value))
+        self.conn.commit()
+
+    # ===== ORDERS =====
+
+    def create_order(self, buyer_id: int, notes: Optional[str] = None) -> int:
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            INSERT INTO orders (buyer_id, notes, status)
+            VALUES (?, ?, 'draft')
+        """, (buyer_id, notes))
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def add_order_line(self, order_id: int, variety_id: int, qty: int = 1) -> int:
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            INSERT INTO order_lines (order_id, variety_id, qty)
+            VALUES (?, ?, ?)
+        """, (order_id, variety_id, max(1, qty)))
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def delete_order_line(self, line_id: int) -> bool:
+        cursor = self.conn.cursor()
+        cursor.execute("DELETE FROM order_lines WHERE id = ?", (line_id,))
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def delete_order(self, order_id: int) -> bool:
+        cursor = self.conn.cursor()
+        cursor.execute("DELETE FROM orders WHERE id = ?", (order_id,))
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def get_orders(self, status: Optional[str] = None) -> List[Dict]:
+        cursor = self.conn.cursor()
+        if status:
+            cursor.execute("""
+                SELECT o.*, b.name as buyer_name, b.contact as buyer_contact
+                FROM orders o
+                LEFT JOIN buyers b ON o.buyer_id = b.id
+                WHERE o.status = ?
+                ORDER BY o.created_at DESC
+            """, (status,))
+        else:
+            cursor.execute("""
+                SELECT o.*, b.name as buyer_name, b.contact as buyer_contact
+                FROM orders o
+                LEFT JOIN buyers b ON o.buyer_id = b.id
+                ORDER BY o.created_at DESC
+            """)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_order(self, order_id: int) -> Optional[Dict]:
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            SELECT o.*, b.name as buyer_name, b.contact as buyer_contact,
+                   b.is_wholesale as buyer_is_wholesale
+            FROM orders o
+            LEFT JOIN buyers b ON o.buyer_id = b.id
+            WHERE o.id = ?
+        """, (order_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+    def get_order_lines(self, order_id: int) -> List[Dict]:
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            SELECT ol.*, v.name as variety_name, v.default_sale_price
+            FROM order_lines ol
+            LEFT JOIN varieties v ON ol.variety_id = v.id
+            WHERE ol.order_id = ?
+            ORDER BY ol.id
+        """, (order_id,))
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_line_assignments(self, order_line_id: int) -> List[Dict]:
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            SELECT oll.*, l.lot_code, l.status as lot_status
+            FROM order_line_lots oll
+            JOIN lots l ON oll.lot_id = l.id
+            WHERE oll.order_line_id = ?
+            ORDER BY oll.id
+        """, (order_line_id,))
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_order_assignments_flat(self, order_id: int) -> List[Dict]:
+        rows: List[Dict] = []
+        for line in self.get_order_lines(order_id):
+            for a in self.get_line_assignments(line["id"]):
+                merged = dict(a)
+                merged["variety_name"] = line.get("variety_name")
+                merged["qty_line"] = line.get("qty")
+                rows.append(merged)
+        return rows
+
+    def attach_lot_to_order_line(self, order_line_id: int, lot_id: int, unit_price: float) -> bool:
+        cursor = self.conn.cursor()
+        line = cursor.execute(
+            "SELECT ol.order_id, ol.variety_id, ol.qty FROM order_lines ol WHERE ol.id = ?",
+            (order_line_id,),
+        ).fetchone()
+        if not line:
+            return False
+        order_id = line["order_id"]
+        order_row = cursor.execute(
+            "SELECT status FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if not order_row or order_row["status"] in ("completed", "cancelled"):
+            return False
+
+        occupied = cursor.execute(
+            """
+            SELECT 1 FROM order_line_lots oll
+            JOIN order_lines ol ON oll.order_line_id = ol.id
+            JOIN orders o ON ol.order_id = o.id
+            WHERE oll.lot_id = ? AND o.status IN ('draft','picking') AND o.id != ?
+            """,
+            (lot_id, order_id),
+        ).fetchone()
+        if occupied:
+            return False
+
+        lot_row = cursor.execute(
+            "SELECT id, variety_id, status FROM lots WHERE id = ?", (lot_id,)
+        ).fetchone()
+        if not lot_row:
+            return False
+        if lot_row["variety_id"] != line["variety_id"]:
+            return False
+        if lot_row["status"] not in ("ready", "harvested"):
+            return False
+
+        cur_assigned = cursor.execute(
+            "SELECT COUNT(*) FROM order_line_lots WHERE order_line_id = ?",
+            (order_line_id,),
+        ).fetchone()[0]
+        if cur_assigned >= line["qty"]:
+            return False
+
+        try:
+            cursor.execute(
+                """
+                INSERT INTO order_line_lots (order_line_id, lot_id, unit_price)
+                VALUES (?, ?, ?)
+                """,
+                (order_line_id, lot_id, unit_price),
+            )
+            cursor.execute(
+                """
+                UPDATE orders SET status = 'picking'
+                WHERE id = ? AND status = 'draft'
+                """,
+                (order_id,),
+            )
+            self.conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            self.conn.rollback()
+            return False
+
+    def remove_line_lot_assignment(self, assignment_id: int) -> bool:
+        cursor = self.conn.cursor()
+        row = cursor.execute(
+            """
+            SELECT ol.order_id FROM order_line_lots oll
+            JOIN order_lines ol ON oll.order_line_id = ol.id
+            WHERE oll.id = ?
+            """,
+            (assignment_id,),
+        ).fetchone()
+        if not row:
+            return False
+        order_id = row["order_id"]
+        cursor.execute("DELETE FROM order_line_lots WHERE id = ?", (assignment_id,))
+        self.conn.commit()
+        self.refresh_order_phase(order_id)
+        return True
+
+    def refresh_order_phase(self, order_id: int):
+        """Если привязок не осталось — переводим заказ из picking в draft."""
+        cursor = self.conn.cursor()
+        cnt = cursor.execute(
+            """
+            SELECT COUNT(*) FROM order_line_lots oll
+            JOIN order_lines ol ON oll.order_line_id = ol.id
+            WHERE ol.order_id = ?
+            """,
+            (order_id,),
+        ).fetchone()[0]
+        ord_row = cursor.execute(
+            "SELECT status FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if ord_row and ord_row["status"] == "picking" and cnt == 0:
+            cursor.execute(
+                "UPDATE orders SET status = 'draft' WHERE id = ?", (order_id,)
+            )
+            self.conn.commit()
+
+    def detach_all_assignments_for_order(self, order_id: int):
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            DELETE FROM order_line_lots WHERE order_line_id IN (
+                SELECT id FROM order_lines WHERE order_id = ?
+            )
+            """,
+            (order_id,),
+        )
+        cursor.execute(
+            """
+            UPDATE orders SET status = 'draft'
+            WHERE id = ? AND status IN ('draft','picking')
+            """,
+            (order_id,),
+        )
+        self.conn.commit()
+
+    def update_order_notes(self, order_id: int, notes: Optional[str]):
+        cursor = self.conn.cursor()
+        cursor.execute("UPDATE orders SET notes = ? WHERE id = ?", (notes, order_id))
+        self.conn.commit()
+
+    def cancel_order(self, order_id: int) -> Tuple[bool, str]:
+        ord_row = self.get_order(order_id)
+        if not ord_row:
+            return False, "Заказ не найден"
+        if ord_row["status"] in ("completed", "cancelled"):
+            return False, "Заказ уже закрыт"
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            DELETE FROM order_line_lots WHERE order_line_id IN (
+                SELECT id FROM order_lines WHERE order_id = ?
+            )
+            """,
+            (order_id,),
+        )
+        cursor.execute(
+            "UPDATE orders SET status = 'cancelled' WHERE id = ?", (order_id,)
+        )
+        self.conn.commit()
+        return True, ""
+
+    def update_order_status(self, order_id: int, status: str):
+        cursor = self.conn.cursor()
+        cursor.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
+        self.conn.commit()
+
+    def complete_order_sale(self, order_id: int) -> Tuple[bool, str]:
+        order = self.get_order(order_id)
+        if not order:
+            return False, "Заказ не найден"
+        if order["status"] in ("completed", "cancelled"):
+            return False, "Заказ уже закрыт"
+
+        buyer = self.get_buyer(order["buyer_id"])
+        buyer_name = buyer["name"] if buyer else None
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        lines = self.get_order_lines(order_id)
+        if not lines:
+            return False, "В заказе нет позиций"
+
+        for line in lines:
+            assign = self.get_line_assignments(line["id"])
+            if len(assign) < line["qty"]:
+                vn = line.get("variety_name") or ""
+                return False, (
+                    f"Не все лотки подобраны: {vn} ({len(assign)}/{line['qty']})"
+                )
+
+        for line in lines:
+            for assign in self.get_line_assignments(line["id"]):
+                lot_id = assign["lot_id"]
+                price = float(assign["unit_price"])
+                self.update_lot_finances(
+                    lot_id,
+                    sale_price=price,
+                    buyer_name=buyer_name,
+                )
+                self.update_lot_status(lot_id, "sold", now)
+
+        self.update_order_status(order_id, "completed")
+        return True, ""
