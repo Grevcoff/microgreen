@@ -1,0 +1,7 @@
+customtkinter
+pandas
+Pillow
+openpyxl
+schedule
+matplotlib
+reportlab>=4.0
